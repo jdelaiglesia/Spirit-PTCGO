@@ -4,6 +4,7 @@ import hashlib
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from spirit.database import db_session, Account
+from spirit.database.player_data import grant_all_cards
 from spirit.game.content.starter import grant_starter_content
 
 def hash_password(password):
@@ -67,6 +68,7 @@ def create_account(username, password):
     # Grant starter decks/packs outside the session (grant opens its own sessions)
     try:
         grant_starter_content(acc_dict["account_id"])
+        grant_all_cards(acc_dict["account_id"])  # 4 of every card
     except Exception as e:
         logging.error(f"Error granting starter content to new account {username}: {e}")
 

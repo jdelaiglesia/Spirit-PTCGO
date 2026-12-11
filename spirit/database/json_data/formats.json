@@ -6,6 +6,9 @@
       "formatName": "Modified",
       "sets": [
         "Free_Energy",
+        "BS",
+        "JG",
+        "FO",
         "CUSTOM",
         "SWSH1",
         "SWSH2",
@@ -36,6 +39,9 @@
       "formatName": "Expanded",
       "sets": [
         "Free_Energy",
+        "BS",
+        "JG",
+        "FO",
         "CUSTOM",
         "BW1",
         "SWSH1",
