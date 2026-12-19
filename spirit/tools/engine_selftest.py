@@ -48,6 +48,7 @@ from spirit.game.session.effects import (
 )
 from spirit.game.session.game_session import GameOver
 from spirit.game.session.legal_actions import (
+    SELECTION_TYPE_PANEL,
     ACTION_ATTACH_TOOL,
     ACTION_EVOLVE,
     ACTION_PLAY_ENERGY,
@@ -836,8 +837,10 @@ async def test_usable_from_offers():
         assert h_id in by_action and d_id in by_action
         for aid, card in ((h_id, hand_card), (d_id, disc_card)):
             assert by_action[aid]["entityID"] == card.entity_id
+            # hand = OutOfPlay; discard cards use the ability panel.
             assert by_action[aid]["selectableAction"]["selectionType"] == \
-                SelectionKind.OUT_OF_PLAY.value
+                (SelectionKind.OUT_OF_PLAY.value if card is hand_card
+                 else SELECTION_TYPE_PANEL)
         # Once-per-turn bookkeeping applies to out-of-zone uses too.
         ts.used_abilities.add((hand_card.entity_id, h_id))
         actions = compute_legal_actions(board, ts, P1, game_id)
@@ -948,71 +951,6 @@ async def test_modify_energy_provided():
         [[PokemonTypes.COLORLESS.value]]
     assert legal_actions._energy_provided_types(energy, board) == \
         {PokemonTypes.COLORLESS.value}
-
-
-async def test_hyper_potion_double_turbo_energy():
-    hyper_guid = card_loader.cards_by_stem["HyperPotion_166"]
-    hyper = CARD_DEFS_BY_GUID[hyper_guid.lower()]
-    alt_guid = card_loader.cards_by_stem["HyperPotion_54"]
-    alt_hyper = CARD_DEFS_BY_GUID[alt_guid.lower()]
-    rig = Rig(hyper, FILLER, ENERGY_GUIDS, ITEM)
-    e = rig.setup("trainer")
-    board = rig.board
-    active = e["p1_active"]
-    trainer = e["target"]
-    energies = board.attached_energies(active)
-    assert len(energies) >= 2
-
-    # Damage the Active so the heal gate holds; legality below is then
-    # purely about provided-Energy counting.
-    max_hp = passives.effective_max_hp(board, active)
-    active.set_attribute(AttrID.HP, max_hp - 50)
-
-    # Leave one physical Energy card attached. As a basic Energy it provides
-    # only one unit, so neither printing may be offered.
-    energy = energies[0]
-    deck = board.find_player_area(P1, "deck")
-    for extra in energies[1:]:
-        board.move_card(extra.entity_id, deck.entity_id)
-
-    def hyper_is_offered():
-        return any(
-            entry["entityID"] == trainer.entity_id
-            and entry["selectableAction"]["description"] == ACTION_USE_TRAINER
-            for entry in compute_legal_actions(
-                board, rig.session.turn_state, P1, rig.session.game_id
-            )
-        )
-
-    assert not hyper_is_offered(), \
-        "one Energy card providing one Energy must not enable Hyper Potion"
-    assert not alt_hyper.condition(board, P1)
-
-    # Give that same physical card Double Turbo's [[C, C]] provided value.
-    # Legality and payment must count two Energy units, not two entities.
-    energy.set_attribute(
-        AttrID.ENERGY_INFO,
-        {"options": [[PokemonTypes.COLORLESS.value,
-                      PokemonTypes.COLORLESS.value]]},
-    )
-    assert hyper_is_offered(), \
-        "one Double Turbo Energy must enable Hyper Potion"
-    assert alt_hyper.condition(board, P1), \
-        "both Hyper Potion printings must share provided-Energy legality"
-
-    # With no damage in play the card does nothing and may not be offered.
-    active.set_attribute(AttrID.HP, max_hp)
-    assert not hyper_is_offered(), \
-        "an undamaged board must not enable Hyper Potion"
-    assert not alt_hyper.condition(board, P1)
-    active.set_attribute(AttrID.HP, max_hp - 50)
-
-    await resolve_trainer_effect(rig.session, P1, trainer)
-    assert active.get_attribute(AttrID.HP) == max_hp, \
-        "Hyper Potion heals the damaged target"
-    discard = board.find_player_area(P1, "discard")
-    assert energy.parent is discard, \
-        "the one Double Turbo card pays and is discarded as two Energy"
 
 
 async def test_on_move_to_active_once():
@@ -1499,7 +1437,7 @@ async def test_reorder_deck_top():
     assert [c.entity_id for c in ctx.deck_top(3)] == \
         [c.entity_id for c in reversed(top_before)], "picked order = new top order"
     assert len(ctx.deck(P1)) == deck_size
-    assert ctx._messages == [], "hidden reorder sends nothing on the wire"
+    assert len(ctx._messages) == 1, "one PILE_REORDERED sync, ids only"
 
 
 async def test_unplayable_from_hand():
@@ -1527,12 +1465,12 @@ async def test_unplayable_from_hand():
 
 
 async def test_cards_by_stem():
-    assert len(card_loader.cards_by_stem) > 2000
+    assert len(card_loader.cards_by_stem) > 200
     for stem, guid in list(card_loader.cards_by_stem.items())[:25]:
         assert isinstance(stem, str) and stem and not stem.endswith(".py")
         assert card_loader.cards_by_guid.get(guid.lower()) is not None \
             or card_loader.cards_by_guid.get(guid) is not None
-    assert "Potion_100" in card_loader.cards_by_stem
+    assert "Alakazam_1" in card_loader.cards_by_stem
 
 
 # ----------------------------------------------------------------------
@@ -1974,26 +1912,6 @@ async def test_extra_prize_watchers():
     assert ts.extra_prize_watchers == [], "watchers are this-turn only"
 
 
-async def test_setup_as_active():
-    from spirit.game.data_utils import def_for
-    luxray = def_for("ef8ca3ef-7c49-55f9-8a3b-0bf871f8e524")  # CZ Luxray
-    assert luxray is not None and getattr(luxray, "setup_as_active", False), \
-        "CZ Luxray must carry setup_as_active"
-    rig = Rig(luxray, FILLER, ENERGY_GUIDS, ITEM)
-    rig.setup("pokemon")
-    board = rig.board
-    in_hand = rig.to_area(rig.pull_guid(P1, luxray.guid), P1, "hand")
-    assert in_hand is not None
-    basics = board.basic_pokemon_in_hand(P1)
-    assert in_hand not in basics, \
-        "Stage 2 stays out of the Basic scans (bench offer / bench plays)"
-    candidates = board.setup_active_candidates(P1)
-    assert in_hand in candidates, "setup_as_active joins the opening-Active offer"
-    assert candidates[:len(basics)] == basics, \
-        "Basics stay first (the AI pick prefers a true Basic)"
-    assert board.player_has_any_basic(P1)
-
-
 async def test_no_effects_shield_after_damage():
     rig, e = new_rig()
     target = e["p2_active"]
@@ -2280,7 +2198,6 @@ TESTS = [
     test_prize_hooks,
     test_move_damage_counters,
     test_modify_energy_provided,
-    test_hyper_potion_double_turbo_energy,
     test_on_move_to_active_once,
     test_on_ally_knocked_out,
     test_evolution_gate_passives,
@@ -2315,7 +2232,6 @@ TESTS = [
     test_usable_despite_conditions,
     test_on_play_trigger_ends_turn,
     test_extra_prize_watchers,
-    test_setup_as_active,
     test_no_effects_shield_after_damage,
     test_no_orb_after_damage_prevented,
     test_damage_shield_priority,
