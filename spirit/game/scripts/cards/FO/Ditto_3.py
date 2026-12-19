@@ -1,5 +1,6 @@
-from spirit.game.data_utils import PokemonCardDef, Attack, Ability, unimplemented
-from spirit.game.attributes import PokemonTypes, PokemonStage, Rarities
+from spirit.game.data_utils import PokemonCardDef, Attack, Ability
+from spirit.game.attributes import PokemonTypes, PokemonStage, Rarities, AbilityTypes
+from spirit.game.card_effects.pokemon import TransformPassive
 
 
 card = PokemonCardDef(
@@ -23,7 +24,8 @@ card = PokemonCardDef(
         Ability(
             title="Transform",
             game_text="If Ditto is your Active Pok\u00e9mon, treat it as if it were the same card as the Defending Pok\u00e9mon, including type, Hit Points, Weakness, and so on, except Ditto can't evolve, always has this Pok\u00e9mon Power, and you may treat any Energy attached to Ditto as Energy of any type. Ditto isn't a copy of any other Pok\u00e9mon while Ditto is Asleep, Confused, or Paralyzed.",
-            effect=unimplemented,
+            ability_type=AbilityTypes.POKE_POWER,
+            passive=TransformPassive(),
         ),
     ],
 )

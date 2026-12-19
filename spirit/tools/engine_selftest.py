@@ -2170,6 +2170,33 @@ async def test_active_only_target_shield():
     assert shield_messages[0]["value"]["wasDamage"] is True
 
 
+async def test_fo_ditto_transform():
+    from spirit.game.data_utils import def_for
+    from spirit.game.session import passives
+    ditto_def = next(d for d in CARD_DEFS_BY_GUID.values()
+                     if getattr(d, "set_code", None) == "FO" and d.display_name == "Ditto")
+    gyarados = def_for("6b38e78c-d49c-515b-9200-11454e4d0e29")  # BS Gyarados
+    rig = Rig(ditto_def, gyarados, ENERGY_GUIDS, ITEM)
+    e = rig.setup("pokemon")
+    board, ditto, foe = rig.board, e["p1_active"], e["p2_active"]
+    assert foe.archetype_id == gyarados.guid, "P2 active is the copied Gyarados"
+    titles = lambda: {a.title for a in passives.granted_extra_attacks(board, ditto)}
+
+    assert passives.effective_pokemon_types(board, ditto) == \
+        list(foe.get_attribute(AttrID.POKEMON_TYPES))
+    assert passives.effective_max_hp(board, ditto) == 100, "Gyarados' HP"
+    assert titles() == {a.title for a in gyarados.abilities if isinstance(a, Attack)}
+    weak = passives.compute_damage(board, foe, ditto, 30)
+    assert weak.weak_types == list(foe.get_attribute(AttrID.WEAKNESS_TYPES) or [])
+    assert passives.evolution_blocked(board, P1, ditto), "Ditto can't evolve"
+
+    ditto.set_attribute(AttrID.SPECIAL_CONDITIONS, ["Asleep"])
+    assert passives.effective_max_hp(board, ditto) == 50, "no copy while Asleep"
+    assert not titles()
+    assert passives.effective_pokemon_types(board, ditto) == \
+        list(ditto.get_attribute(AttrID.POKEMON_TYPES))
+
+
 TESTS = [
     test_temp_passive_prevents_then_expires,
     test_temp_passive_cleared_on_leave,
@@ -2242,6 +2269,7 @@ TESTS = [
     test_snipe_single_target_shield,
     test_spread_ignores_protected_targets,
     test_active_only_target_shield,
+    test_fo_ditto_transform,
 ]
 
 

@@ -23,7 +23,7 @@ from spirit.game.session.effects import (
     is_trainer_card,
 )
 from spirit.game.session.passives import (
-    Passive, carrier_pokemon, effective_bench_capacity,
+    Passive, ability_locked, carrier_pokemon, effective_bench_capacity,
 )
 from spirit.game.models.board import PokemonEntity
 
@@ -215,6 +215,90 @@ class SuddenTransformationPassive(Passive):
                 if isinstance(ability, Attack):
                     attacks.append(ability)
         return attacks
+
+
+# --- Ditto (FO): Transform --------------------------------------------------
+
+_TRANSFORM_OFF = tuple(CLIENT_SPECIAL_CONDITION_NAMES[c] for c in (
+    SpecialConditions.ASLEEP, SpecialConditions.CONFUSED, SpecialConditions.PARALYZED))
+_BASIC_ENERGY_TYPES = tuple(t.value for t in (
+    PokemonTypes.GRASS, PokemonTypes.FIRE, PokemonTypes.WATER, PokemonTypes.LIGHTNING,
+    PokemonTypes.PSYCHIC, PokemonTypes.FIGHTING))
+
+
+def _printed(pokemon, attr, default=None):
+    """The card's printed value, ignoring passives (so two Dittos can't recurse)."""
+    return pokemon.attribute_originals.get(attr.value, pokemon.get_attribute(attr, default))
+
+
+class TransformPassive(Passive):
+    """Active Ditto is the Defending Pokemon's card: type, HP, Weakness,
+    Resistance, retreat cost and attacks (not its Power), and its Energy counts
+    as any type. Off while Asleep/Confused/Paralyzed; Ditto never evolves."""
+
+    @staticmethod
+    def _defending(pokemon):
+        """The Pokemon `pokemon` copies right now, else None. Walks the entity
+        tree (playmat > player > area > pokemon) because most hooks get no board."""
+        area = pokemon.parent
+        if area is None or area.get_attribute(AttrID.NAME) != "activePokemonArea":
+            return None
+        if any(c in (pokemon.get_attribute(AttrID.SPECIAL_CONDITIONS) or [])
+               for c in _TRANSFORM_OFF):
+            return None
+        me = area.parent
+        for foe in (me.parent.children if me and me.parent else []):
+            if foe is me:
+                continue
+            for foe_area in foe.children:
+                if foe_area.get_attribute(AttrID.NAME) == "activePokemonArea":
+                    return next((c for c in foe_area.children
+                                 if isinstance(c, PokemonEntity)), None)
+        return None
+
+    def _copy(self, pokemon, carrier):
+        return self._defending(pokemon) if carrier is pokemon else None
+
+    def modify_pokemon_types(self, types, pokemon, carrier):
+        src = self._copy(pokemon, carrier)
+        return list(src.get_attribute(AttrID.POKEMON_TYPES) or []) if src else types
+
+    def max_hp_bonus(self, pokemon, carrier):
+        src = self._copy(pokemon, carrier)
+        return _printed(src, AttrID.HP, 0) - _printed(pokemon, AttrID.HP, 0) if src else 0
+
+    def modify_weakness(self, calc, carrier):
+        src = self._copy(calc.target, carrier)
+        if src:
+            calc.weak_types = list(src.get_attribute(AttrID.WEAKNESS_TYPES) or [])
+
+    def modify_resistance(self, calc, carrier):
+        src = self._copy(calc.target, carrier)
+        if src:
+            calc.resist_type = src.get_attribute(AttrID.RESISTANCE_TYPES)
+
+    def modify_retreat_cost(self, cost, pokemon, carrier, board):
+        src = self._copy(pokemon, carrier)
+        return int(src.get_attribute(AttrID.RETREAT_COST) or 0) if src else cost
+
+    def granted_attacks(self, board, pokemon, carrier):
+        src = self._copy(pokemon, carrier)
+        return [a for a in (getattr(def_for(src.archetype_id), "abilities", None) or [])
+                if isinstance(a, Attack)] if src else []
+
+    def modify_energy_provided(self, options, energy, holder, board):
+        if holder is None or not _has_transform(holder) \
+                or not self._defending(holder) or ability_locked(board, holder):
+            return options
+        return [[t] * len(o) for o in options for t in _BASIC_ENERGY_TYPES]
+
+    def blocks_evolution(self, player_id, target, carrier):
+        return target is carrier
+
+
+def _has_transform(pokemon):
+    return any(isinstance(getattr(a, "passive", None), TransformPassive)
+               for a in getattr(def_for(pokemon.archetype_id), "abilities", None) or [])
 
 
 # --- Raikou (VIV): Amazing Shot -------------------------------------------
