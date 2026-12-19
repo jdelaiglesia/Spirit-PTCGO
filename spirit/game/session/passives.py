@@ -86,6 +86,8 @@ class DamageCalc:
             target.get_attribute(AttrID.WEAKNESS_TYPES) or []
         )
         self.resistance_applies = True
+        # Rewritable by modify_resistance hooks (Porygon's Conversion 2).
+        self.resist_type = target.get_attribute(AttrID.RESISTANCE_TYPES)
         self.weakness_hit = False
         self.resistance_hit = False
         self.prevented = False
@@ -142,7 +144,8 @@ class Passive:
         rewrite calc.weak_types / calc.weakness_multiplier."""
 
     def modify_resistance(self, calc: DamageCalc, carrier: BoardEntity):
-        """May clear calc.resistance_applies ("... has no Resistance")."""
+        """May clear calc.resistance_applies ("... has no Resistance") or
+        rewrite calc.resist_type."""
 
     def modify_damage_taken(self, calc: DamageCalc, carrier: BoardEntity):
         """Defender-side "takes less damage" step (runs after W/R)."""
@@ -560,8 +563,7 @@ def compute_damage(
         if calc.weakness_applies and any(t in calc.weak_types for t in attacker_types):
             calc.weakness_hit = True
             calc.amount *= calc.weakness_multiplier
-        resist_type = target.get_attribute(AttrID.RESISTANCE_TYPES)
-        if calc.resistance_applies and resist_type in attacker_types:
+        if calc.resistance_applies and calc.resist_type in attacker_types:
             calc.resistance_hit = True
             calc.amount = max(0, calc.amount - RESISTANCE_REDUCTION)
 

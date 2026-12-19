@@ -111,7 +111,8 @@ def create_card_set_bundle(png_mapping, template_path, target_bundle_name, keep_
             
         print(f"Processing asset: {asset_name} from {png_path}")
         try:
-            img = Image.open(png_path)
+            # RGB sources come out fully transparent in the DXT5 texture.
+            img = Image.open(png_path).convert("RGBA")
             img_square = pad_to_square(img)
             if keep_size:
                 resized_img = img_square

@@ -8,6 +8,7 @@ import uuid
 import sqlite3
 import time
 
+from spirit.game.content.sets import card_script_counts
 from spirit.game.models.avatar import get_avatar_items, get_default_avatar_items_list, AvatarArchetype
 from spirit.database.player_data import merge_account_settings
 from spirit.game.progression.account import build_account_attributes
@@ -128,6 +129,15 @@ def reload_sets():
             # feeds them UNFILTERED into CachedViewModel (KeyNotFoundException). Clear them so the
             # popup falls back to the cache-safe preview-cards path (attr 201505) or the text panel.
             manager = FormatManager()
+            # The client looks up every card's set in this list (KeyNotFoundException
+            # in CollapseCardStacks), so imported sets missing from sets.json are added.
+            known = {s.get("name") for s in SETS_DB}
+            for number, (code, count) in enumerate(sorted(card_script_counts().items()), 2):
+                if code not in known:
+                    SETS_DB.append({"name": code, "externalId": code, "number": number,
+                                    "count": count, "filter": True, "block": "NONE",
+                                    "featuredArchetypes": [], "visibleUnfilterable": False,
+                                    "promo": False})
             for s in SETS_DB:
                 if s.get("featuredArchetypes"):
                     s["featuredArchetypes"] = []

@@ -710,3 +710,399 @@ async def discard_random_from_hand(ctx, player_id: Optional[str] = None,
     picks = random.sample(hand, min(count, len(hand)))
     await ctx.discard_cards(picks)
     return picks
+
+
+# ----------------------------------------------------------------------
+# Generic building blocks (Base Set era text)
+# ----------------------------------------------------------------------
+
+def count_energy_beyond_cost(energy_type, cap: Optional[int] = None):
+    """count_fn: attached Energy of `energy_type` NOT used to pay this
+    attack's cost (Hydro Pump). cap limits the counted extras."""
+    total = count_energy("self", energy_type, cards=True)
+    type_value = getattr(energy_type, "value", energy_type)
+
+    def count(ctx) -> int:
+        paid = sum(n for t, n in (getattr(ctx.ability, "cost", None) or {}).items()
+                   if getattr(t, "value", t) == type_value)
+        extra = max(0, total(ctx) - paid)
+        return min(extra, cap) if cap is not None else extra
+    return count
+
+
+def half_defender_hp(ctx) -> int:
+    """count_fn: half the Defending Pokemon's remaining HP, rounded UP to 10."""
+    d = ctx.defender
+    hp = d.get_attribute(AttrID.HP, 0) if d is not None else 0
+    return -(-hp // 20) * 10
+
+
+def damage_self(amount: int):
+    """`also=` rider: the attacker damages itself (no W/R)."""
+    async def effect(ctx):
+        await ctx.deal_damage(amount, target=ctx.attacker, apply_modifiers=False)
+    return effect
+
+
+def requires_defender_condition(condition):
+    """Attack.condition: usable only while the Defending Pokemon has `condition`."""
+    name = CLIENT_SPECIAL_CONDITION_NAMES[condition]
+
+    def check(board, player_id, pokemon=None):
+        opponent = next((p for p in board.player_ids if p != player_id), None)
+        d = board.active_pokemon(opponent) if opponent else None
+        return d is not None and name in (d.get_attribute(AttrID.SPECIAL_CONDITIONS) or [])
+    return check
+
+
+# ----------------------------------------------------------------------
+# Attack copying / locking / mirroring (Base Set era text)
+# ----------------------------------------------------------------------
+
+def _attacks_of(pokemon) -> list:
+    return [a for a in getattr(def_for(pokemon.archetype_id), "abilities", [])
+            if isinstance(a, Attack)]
+
+
+async def copy_defender_attack(ctx):
+    """Choose 1 of the Defending Pokemon's attacks and use it as this attack
+    (costs and other requirements are ignored; the attacker's type is unchanged)."""
+    defender = ctx.defender
+    candidates = [(defender, a) for a in _attacks_of(defender)] if defender else []
+    if not candidates:
+        return
+    picked = await ctx.choose_attack_to_copy(candidates, "Choose an attack to copy")
+    if picked is not None:
+        await ctx.use_attack(picked[1])
+
+
+async def lock_chosen_defender_attack(ctx):
+    """Choose 1 of the Defending Pokemon's attacks; it can't use it during the
+    opponent's next turn."""
+    defender = ctx.defender
+    if defender is None or ctx.effects_blocked(defender):
+        return
+    candidates = [(defender, a) for a in _attacks_of(defender)]
+    if not candidates:
+        return
+    picked = await ctx.choose_attack_to_copy(candidates, "Choose an attack it can't use")
+    if picked is not None:
+        state = ctx.session.turn_state
+        state.attack_locks[(defender.entity_id, picked[1].ability_id)] = state.turn_number + 1
+
+
+def lock_self_while_in_play(inner=None):
+    """Wraps an attack effect: after it resolves (whatever the outcome) this
+    attack can't be used again while the Pokemon stays in play."""
+    async def effect(ctx):
+        try:
+            if inner is None:
+                await ctx.deal_damage()
+            else:
+                await inner(ctx)
+        finally:
+            ctx.session.turn_state.attack_locks[
+                (ctx.attacker.entity_id, ctx.ability.ability_id)] = 10 ** 9
+    return effect
+
+
+async def repeat_damage_taken(ctx):
+    """"If this Pokemon was attacked last turn, do the final result of that
+    attack on the Defending Pokemon" -- damage only (the damage this Pokemon
+    took last turn, no Weakness/Resistance); conditions/effects aren't mirrored."""
+    amount = ctx.damage_taken_last_turn(ctx.attacker)
+    if amount > 0:
+        await ctx.deal_damage(amount, apply_modifiers=False)
+
+
+async def mark_destiny_bond(ctx):
+    """Rider: until the end of the opponent's next turn this Pokemon is bound
+    (see destiny_bond_on_ko)."""
+    ctx.attacker._destiny_bond_until = ctx.session.turn_state.turn_number + 1
+
+
+async def destiny_bond_on_ko(ctx):
+    """ON_KNOCKED_OUT effect: if a Pokemon's attack Knocks Out this bound
+    Pokemon, Knock Out that Pokemon."""
+    until = getattr(ctx.source, "_destiny_bond_until", 0)
+    if ctx.ko_from_attack and ctx.ko_attacker is not None \
+            and ctx.session.turn_state.turn_number <= until:
+        await ctx.knock_out(ctx.ko_attacker)
+
+
+_CONVERTIBLE = ("GRASS", "FIRE", "WATER", "LIGHTNING", "PSYCHIC", "FIGHTING", "DARKNESS", "METAL")
+
+
+def _type_override_passive_cls():
+    from spirit.game.session.passives import Passive, carrier_pokemon
+
+    class _Override(Passive):
+        """Rewrites the carrier's Weakness or Resistance type for incoming damage."""
+
+        def __init__(self, kind: str, type_value: int):
+            self.kind, self.type_value = kind, type_value
+
+        def modify_weakness(self, calc, carrier):
+            if self.kind == "weakness" and carrier_pokemon(carrier) is calc.target:
+                calc.weak_types = [self.type_value]
+
+        def modify_resistance(self, calc, carrier):
+            if self.kind == "resistance" and carrier_pokemon(carrier) is calc.target:
+                calc.resist_type = self.type_value
+    return _Override
+
+
+async def _choose_type(ctx, prompt: str):
+    from spirit.game.attributes import PokemonTypes
+    names = [n for n in _CONVERTIBLE if n in PokemonTypes.__members__]
+    idx = await ctx.choose(prompt, [n.title() for n in names] + ["Don't change"])
+    return None if idx is None or idx >= len(names) else PokemonTypes[names[idx]].value
+
+
+async def change_defender_weakness(ctx):
+    """If the Defending Pokemon has a Weakness, you may change it to a type of
+    your choice other than Colorless (lasts until it leaves the Active spot)."""
+    defender = ctx.defender
+    if defender is None or ctx.effects_blocked(defender) \
+            or not defender.get_attribute(AttrID.WEAKNESS_TYPES):
+        return
+    new_type = await _choose_type(ctx, "Change the Defending Pokémon's Weakness to:")
+    if new_type is not None:
+        ctx.add_temporary_passive(defender, _type_override_passive_cls()("weakness", new_type))
+
+
+async def change_own_resistance(ctx):
+    """Change this Pokemon's Resistance to a type of your choice other than
+    Colorless (lasts until it leaves the Active spot)."""
+    new_type = await _choose_type(ctx, "Change this Pokémon's Resistance to:")
+    if new_type is not None:
+        ctx.add_temporary_passive(ctx.attacker, _type_override_passive_cls()("resistance", new_type))
+
+
+def prevent_small_hits_next_turn(threshold: int):
+    """Printed damage, then during the opponent's next turn any single hit of
+    `threshold` or less (after Weakness/Resistance) done to this Pokemon is
+    prevented (Harden). Other effects of the attack still happen."""
+    from spirit.game.session.passives import Passive, carrier_pokemon
+
+    class _SmallHitShield(Passive):
+        def modify_damage_taken(self, calc, carrier):
+            if calc.is_attack and calc.is_opposing \
+                    and carrier_pokemon(carrier) is calc.target and calc.amount <= threshold:
+                calc.amount = 0
+
+    async def effect(ctx):
+        await ctx.deal_damage()
+        ctx.add_passive_through_opponents_turn(ctx.attacker, _SmallHitShield())
+    return effect
+
+
+# ----------------------------------------------------------------------
+# Drain / self-condition / bench riders (Jungle era text)
+# ----------------------------------------------------------------------
+
+def drain_attack(fraction: float = 1.0):
+    """Printed damage, then heal this Pokemon `fraction` of the damage dealt,
+    rounded up to the nearest 10 (Mega Drain 0.5, Leech Life 1.0)."""
+    async def effect(ctx):
+        dealt = await ctx.deal_damage()
+        amount = int(-(-(dealt or 0) * fraction // 10)) * 10
+        if amount > 0:
+            await ctx.heal(amount, ctx.attacker)
+    return effect
+
+
+def condition_self(condition, on_tails: bool = False):
+    """`also=` rider: the attacker gets `condition` (on_tails=True: only if a
+    coin flip lands tails)."""
+    async def effect(ctx):
+        if on_tails:
+            results = await ctx.flip_coins(1, _title(ctx))
+            if results and results[0]:
+                return
+        await ctx.apply_special_condition(ctx.attacker, condition)
+    return effect
+
+
+async def damage_bench_of_defender_type(ctx):
+    """Chain Lightning: printed damage; if the Defending Pokemon isn't
+    Colorless, 10 to every Benched Pokemon (both sides) sharing its type."""
+    from spirit.game.attributes import PokemonTypes
+    defender = ctx.defender
+    types = set(defender.get_attribute(AttrID.POKEMON_TYPES) or []) if defender else set()
+    types.discard(PokemonTypes.COLORLESS.value)
+    await ctx.deal_damage()
+    for pokemon in ctx.my_bench() + ctx.opponent_bench():
+        if types & set(pokemon.get_attribute(AttrID.POKEMON_TYPES) or []):
+            await ctx.deal_damage(10, target=pokemon, apply_modifiers=False)
+
+
+async def return_defender_to_hand(ctx):
+    """Printed damage; unless that Knocks it Out, the Defending Pokemon and all
+    attached cards go back to the opponent's hand."""
+    from spirit.game.session.effects import full_stack
+    defender = ctx.defender
+    await ctx.deal_damage()
+    if defender is None or ctx.effects_blocked(defender) \
+            or defender.get_attribute(AttrID.HP, 0) <= 0:
+        return
+    stack = [c for c in full_stack(defender) if c is not defender] + [defender]
+    await ctx.put_in_hand(stack, reveal=False)
+
+    async def _promote():
+        if not await ctx.session._promote_new_active(ctx.opponent_id):
+            name = ctx.session.players[ctx.opponent_id].screen_name
+            await ctx.session.end_game(ctx.player_id, f"{name} has no Pokémon left")
+    ctx.deferred_actions.append(_promote)
+
+
+def reduce_damage_from_defender(amount: int):
+    """Printed damage; during the opponent's next turn, attacks by the current
+    Defending Pokemon do `amount` less to this Pokemon (after W/R)."""
+    from spirit.game.session.passives import Passive, carrier_pokemon
+
+    class _Reduce(Passive):
+        def __init__(self, source_id):
+            self.source_id = source_id
+
+        def modify_damage_taken(self, calc, carrier):
+            if calc.is_attack and carrier_pokemon(carrier) is calc.target \
+                    and calc.attacker is not None and calc.attacker.entity_id == self.source_id:
+                calc.amount = max(0, calc.amount - amount)
+
+    async def effect(ctx):
+        defender = ctx.defender
+        await ctx.deal_damage()
+        if defender is not None:
+            ctx.add_passive_through_opponents_turn(ctx.attacker, _Reduce(defender.entity_id))
+    return effect
+
+
+def flip_then(rider):
+    """Printed damage, then flip a coin; heads runs `rider(ctx)`."""
+    async def effect(ctx):
+        await ctx.deal_damage()
+        results = await ctx.flip_coins(1, _title(ctx))
+        if results and results[0]:
+            await rider(ctx)
+    return effect
+
+
+async def draw_one(ctx):
+    await ctx.draw_cards(1)
+
+
+async def lock_defender(ctx):
+    lock_defender_attacks(ctx)
+
+
+def boost_attack_next_turn(title: str, amount: int):
+    """During your next turn this Pokemon's `title` attack does `amount` more."""
+    async def effect(ctx):
+        from spirit.game.session.passives import TurnDamageModifier
+        ctx.add_turn_damage_modifier(TurnDamageModifier(
+            amount=amount, player_id=ctx.player_id, attack_title=title,
+            source_entity_id=ctx.attacker.entity_id,
+            expires_after_turn=ctx.session.turn_state.turn_number + 2))
+    return effect
+
+
+def is_named(*names):
+    """Predicate: Pokemon (in play or in the deck) with one of these names."""
+    def pred(card) -> bool:
+        return card.get_attribute(AttrID.EVOLUTION_LOGIC_NAME) in names
+    return pred
+
+
+# ----------------------------------------------------------------------
+# Fossil era text
+# ----------------------------------------------------------------------
+
+def flip_bench_splash(amount: int):
+    """Blizzard: printed damage, flip: heads hits every opponent's Benched
+    Pokemon for `amount`, tails hits your own (no Weakness/Resistance)."""
+    async def effect(ctx):
+        await ctx.deal_damage()
+        results = await ctx.flip_coins(1, _title(ctx))
+        bench = ctx.opponent_bench() if results and results[0] else ctx.my_bench()
+        for target in bench:
+            await ctx.deal_damage(amount, target=target, apply_modifiers=False)
+    return effect
+
+
+def flip_per_bench(amount: int, recoil_per_tails: int):
+    """Thunderstorm: printed damage, one coin per opponent's Benched Pokemon
+    (heads: `amount` to it), then recoil per tails."""
+    async def effect(ctx):
+        await ctx.deal_damage()
+        bench = ctx.opponent_bench()
+        if not bench:
+            return
+        results = await ctx.flip_coins(len(bench), _title(ctx))
+        for target, heads in zip(bench, results):
+            if heads:
+                await ctx.deal_damage(amount, target=target, apply_modifiers=False)
+        tails = sum(1 for r in results if not r)
+        if tails:
+            await ctx.deal_damage(recoil_per_tails * tails, target=ctx.attacker,
+                                  apply_modifiers=False)
+    return effect
+
+
+async def damage_ignoring_weakness_resistance(ctx):
+    """Printed damage with no Weakness/Resistance (Sonicboom)."""
+    await ctx.deal_damage(apply_modifiers=False)
+
+
+def discard_energy_to_mill(energy_type):
+    """Discard any number of own `energy_type` Energy; mill that many cards
+    from the opponent's deck (Wildfire)."""
+    type_value = getattr(energy_type, "value", energy_type)
+
+    async def effect(ctx):
+        energies = [e for e in ctx.attached_energies(ctx.attacker)
+                    if energy_provides_type(e, type_value)]
+        if not energies:
+            return
+        picks = await ctx.choose_cards(energies, len(energies), minimum=0,
+                                       prompt="Choose Energy to discard")
+        if picks:
+            await ctx.discard_cards(picks)
+            await ctx.discard_cards(ctx.deck_top(len(picks), ctx.opponent_id))
+    return effect
+
+
+def sequence(*effects):
+    """Run several effects in printed order."""
+    async def effect(ctx):
+        for step in effects:
+            await step(ctx)
+    return effect
+
+
+def lock_opponent_trainers():
+    """Printed damage; the opponent can't play Trainer cards next turn (Headache)."""
+    async def effect(ctx):
+        from spirit.game.session.effects import is_trainer_card
+        await ctx.deal_damage()
+        ctx.lock_plays(ctx.opponent_id, is_trainer_card)
+    return effect
+
+
+async def flip_heal_self(ctx):
+    """Flip a coin; heads removes 1 damage counter from this Pokemon."""
+    results = await ctx.flip_coins(1, _title(ctx))
+    if results and results[0]:
+        await ctx.heal(10, ctx.attacker)
+
+
+def requires_self_damaged(board, player_id, pokemon):
+    """Attack.condition: this Pokemon has at least 1 damage counter."""
+    from spirit.game.session.passives import effective_max_hp
+    return pokemon.get_attribute(AttrID.HP, 0) < effective_max_hp(board, pokemon)
+
+
+async def rearrange_a_deck(ctx):
+    """Prophecy: look at the top 3 cards of either deck and rearrange them."""
+    idx = await ctx.choose("Rearrange which deck?", ["Yours", "Opponent's"])
+    await ctx.reorder_deck_top(3, ctx.opponent_id if idx == 1 else ctx.player_id)
