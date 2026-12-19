@@ -9,6 +9,7 @@ from spirit.game.scripts.products import loader as product_loader
 from spirit.database.economy_data import list_shop_items
 from spirit.game.scripts.cards import loader as card_loader
 
+SHOP_STOCKED = False  # closed beta: nothing for sale yet; True restores boosters + admin items
 DEFAULT_BOOSTER_PRICE = 200
 # Listed under SKU GUIDs: the client evicts real shop GUIDs from the collection on shop exit.
 SKU_LISTED_TYPES = frozenset(t.value for t in (
@@ -61,6 +62,9 @@ class ShopManager:
 
         try:
             self._add_tokens_product()
+            if not SHOP_STOCKED:
+                logging.info("[Shop] SHOP_STOCKED is off: shop left empty (tokens only).")
+                return
 
             products = product_loader.products
 
